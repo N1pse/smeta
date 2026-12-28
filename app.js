@@ -902,10 +902,519 @@
     }
   });
 
-  // Save PDF / Print
-  el.printBtn.addEventListener('click', () => {
-    updateSummaryUI();
-    window.print();
+  // Pure-JS PDF 1.4 builder (embeds crisp high-DPI JPEG pages — zero external deps, works offline)
+  function dataUrlToUint8Array(dataUrl) {
+    const base64 = dataUrl.split(',')[1];
+    const binary = atob(base64);
+    const len = binary.length;
+    const bytes = new Uint8Array(len);
+    for (let i = 0; i < len; i++) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+    return bytes;
+  }
+
+  function buildPdfFromJpegs(pages) {
+    const encoder = new TextEncoder();
+    const parts = [];
+    let offset = 0;
+    const offsets = [0]; // object 0 is free head
+
+    const pushStr = (s) => {
+      const b = encoder.encode(s);
+      parts.push(b);
+      offset += b.length;
+    };
+
+    const pushBytes = (b) => {
+      parts.push(b);
+      offset += b.length;
+    };
+
+    // Header (with binary comment bytes per PDF spec)
+    pushStr('%PDF-1.4\n%\xE2\xE3\xCF\xD3\n');
+
+    // Objects layout:
+    // 1: Catalog
+    // 2: Pages
+    // For each page i (0..N-1):
+    //   3 + i*3     : Page object
+    //   3 + i*3 + 1 : Content stream
+    //   3 + i*3 + 2 : Image XObject
+    const pageObjIds = pages.map((_, i) => 3 + i * 3);
+
+    // 1: Catalog
+    offsets.push(offset);
+    pushStr('1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n');
+
+    // 2: Pages
+    offsets.push(offset);
+    pushStr(`2 0 obj\n<< /Type /Pages /Kids [${pageObjIds.map((id) => `${id} 0 R`).join(' ')}] /Count ${pages.length} >>\nendobj\n`);
+
+    pages.forEach((page, i) => {
+      const pageId = 3 + i * 3;
+      const contentId = pageId + 1;
+      const imgId = pageId + 2;
+      const wPt = page.widthPt.toFixed(2);
+      const hPt = page.heightPt.toFixed(2);
+
+      // Page
+      offsets.push(offset);
+      pushStr(
+        `${pageId} 0 obj\n` +
+        `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${wPt} ${hPt}] ` +
+        `/Resources << /XObject << /Im0 ${imgId} 0 R >> >> /Contents ${contentId} 0 R >>\n` +
+        `endobj\n`
+      );
+
+      // Content stream
+      const streamStr = `q\n${wPt} 0 0 ${hPt} 0 0 cm\n/Im0 Do\nQ\n`;
+      offsets.push(offset);
+      pushStr(`${contentId} 0 obj\n<< /Length ${streamStr.length} >>\nstream\n${streamStr}endstream\nendobj\n`);
+
+      // Image XObject
+      offsets.push(offset);
+      pushStr(
+        `${imgId} 0 obj\n` +
+        `<< /Type /XObject /Subtype /Image /Width ${page.widthPx} /Height ${page.heightPx} ` +
+        `/ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${page.jpegBytes.length} >>\nstream\n`
+      );
+      pushBytes(page.jpegBytes);
+      pushStr('\nendstream\nendobj\n');
+    });
+
+    // Cross-reference table
+    const xrefOffset = offset;
+    const totalObjs = offsets.length;
+    pushStr(`xref\n0 ${totalObjs}\n0000000000 65535 f \n`);
+    for (let i = 1; i < totalObjs; i++) {
+      pushStr(String(offsets[i]).padStart(10, '0') + ' 00000 n \n');
+    }
+
+    pushStr(`trailer\n<< /Size ${totalObjs} /Root 1 0 R >>\nstartxref\n${xrefOffset}\n%%EOF`);
+
+    const totalLen = parts.reduce((acc, b) => acc + b.length, 0);
+    const out = new Uint8Array(totalLen);
+    let pos = 0;
+    for (const part of parts) {
+      out.set(part, pos);
+      pos += part.length;
+    }
+    return new Blob([out], { type: 'application/pdf' });
+  }
+
+  function drawRoundedRect(ctx, x, y, w, h, r) {
+    ctx.beginPath();
+    ctx.moveTo(x + r, y);
+    ctx.lineTo(x + w - r, y);
+    ctx.quadraticCurveTo(x + w, y, x + w, y + r);
+    ctx.lineTo(x + w, y + h - r);
+    ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
+    ctx.lineTo(x + r, y + h);
+    ctx.quadraticCurveTo(x, y + h, x, y + h - r);
+    ctx.lineTo(x, y + r);
+    ctx.quadraticCurveTo(x, y, x + r, y);
+    ctx.closePath();
+  }
+
+  function wrapCanvasText(ctx, text, maxWidth) {
+    const words = String(text || '').trim().split(/\s+/);
+    const lines = [];
+    let current = '';
+    for (const word of words) {
+      const test = current ? `${current} ${word}` : word;
+      if (ctx.measureText(test).width <= maxWidth || !current) {
+        current = test;
+      } else {
+        lines.push(current);
+        current = word;
+      }
+    }
+    if (current) lines.push(current);
+    return lines.length > 0 ? lines : ['—'];
+  }
+
+  async function generateReceiptPdfBlob() {
+    if (document.fonts && document.fonts.ready) {
+      try {
+        await document.fonts.ready;
+      } catch (_) {
+        // Proceed with system fonts
+      }
+    }
+
+    const project = getActiveProject();
+    const calc = computeTotals(project);
+    const FONT = '-apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Arial, sans-serif';
+
+    const PAGE_W_PT = 595.28;
+    const PAGE_H_PT = 841.89;
+    const SCALE = 2.5;
+    const W = Math.round(PAGE_W_PT * SCALE); // 1488 px
+    const H = Math.round(PAGE_H_PT * SCALE); // 2105 px
+    const PAD_X = 92;
+    const PAD_TOP = 84;
+    const PAD_BOTTOM = 76;
+    const CONTENT_W = W - PAD_X * 2; // 1304 px
+
+    const COL_NAME_W = 735;
+    const COL_QTY_X = PAD_X + 915;
+    const COL_PRICE_X = PAD_X + 1095;
+    const COL_SUM_X = PAD_X + CONTENT_W;
+
+    const pages = [];
+    let canvas = null;
+    let ctx = null;
+    let y = PAD_TOP;
+
+    const dateStr = new Date().toLocaleDateString('uk-UA', {
+      day: '2-digit',
+      month: 'long',
+      year: 'numeric'
+    });
+
+    const flushPage = () => {
+      if (!canvas) return;
+      const dataUrl = canvas.toDataURL('image/jpeg', 0.94);
+      pages.push({
+        widthPt: PAGE_W_PT,
+        heightPt: PAGE_H_PT,
+        widthPx: W,
+        heightPx: H,
+        jpegBytes: dataUrlToUint8Array(dataUrl)
+      });
+    };
+
+    const drawTableHeader = () => {
+      ctx.font = `500 20px ${FONT}`;
+      ctx.fillStyle = '#6E6E73';
+      ctx.textBaseline = 'middle';
+
+      ctx.textAlign = 'left';
+      ctx.fillText('Вид робіт', PAD_X, y + 14);
+      ctx.textAlign = 'right';
+      ctx.fillText('Кількість', COL_QTY_X, y + 14);
+      ctx.fillText('Ціна', COL_PRICE_X, y + 14);
+      ctx.fillText('Сума', COL_SUM_X, y + 14);
+
+      y += 34;
+      ctx.strokeStyle = '#D2D2D7';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(PAD_X, y);
+      ctx.lineTo(PAD_X + CONTENT_W, y);
+      ctx.stroke();
+      y += 16;
+    };
+
+    const startPage = (isFirst) => {
+      if (canvas) flushPage();
+      canvas = document.createElement('canvas');
+      canvas.width = W;
+      canvas.height = H;
+      ctx = canvas.getContext('2d');
+
+      // Pure white paper background
+      ctx.fillStyle = '#FFFFFF';
+      ctx.fillRect(0, 0, W, H);
+      y = PAD_TOP;
+
+      if (isFirst) {
+        // Subtle receipt label
+        ctx.font = `500 22px ${FONT}`;
+        ctx.fillStyle = '#6E6E73';
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'top';
+        ctx.fillText('Кошторис робіт', PAD_X, y);
+
+        // Date on top right
+        ctx.textAlign = 'right';
+        ctx.fillText(dateStr, PAD_X + CONTENT_W, y);
+        y += 34;
+
+        // Object Title
+        ctx.font = `700 46px ${FONT}`;
+        ctx.fillStyle = '#000000';
+        ctx.textAlign = 'left';
+        ctx.fillText(project.name || 'Без назви', PAD_X, y);
+        y += 66;
+
+        // Crisp black header separator
+        ctx.strokeStyle = '#1D1D1F';
+        ctx.lineWidth = 3;
+        ctx.beginPath();
+        ctx.moveTo(PAD_X, y);
+        ctx.lineTo(PAD_X + CONTENT_W, y);
+        ctx.stroke();
+        y += 22;
+      } else {
+        // Continuation page small header
+        ctx.font = `500 20px ${FONT}`;
+        ctx.fillStyle = '#6E6E73';
+        ctx.textBaseline = 'top';
+        ctx.textAlign = 'left';
+        ctx.fillText(`${project.name || 'Кошторис робіт'} (продовження)`, PAD_X, y);
+        ctx.textAlign = 'right';
+        ctx.fillText(dateStr, PAD_X + CONTENT_W, y);
+        y += 38;
+      }
+
+      drawTableHeader();
+    };
+
+    const ensureSpace = (neededPx) => {
+      if (y + neededPx > H - PAD_BOTTOM) {
+        startPage(false);
+      }
+    };
+
+    startPage(true);
+
+    const wallsArea = Number(project.areas.walls) || 0;
+    const ceilingArea = Number(project.areas.ceiling) || 0;
+    const slopesLen = Number(project.areas.slopes) || 0;
+    const totalBaseM2 = wallsArea + ceilingArea;
+
+    // Render each enabled group
+    for (const group of GROUPS) {
+      const items = project.items.filter((i) => i.group === group.id && i.enabled);
+      if (items.length === 0) continue;
+
+      const gSum = (calc.groupTotals[group.id] || 0) * calc.factor;
+      let gRate = '';
+      if (group.id === 'walls' && wallsArea > 0) {
+        gRate = `${formatMoney(gSum / wallsArea).replace(' ₴', '')} ₴/м²`;
+      } else if (group.id === 'ceiling' && ceilingArea > 0) {
+        gRate = `${formatMoney(gSum / ceilingArea).replace(' ₴', '')} ₴/м²`;
+      } else if (group.id === 'slopes' && slopesLen > 0) {
+        gRate = `${formatMoney(gSum / slopesLen).replace(' ₴', '')} ₴/м.п.`;
+      }
+
+      // Ensure group header + at least first row fit together
+      ensureSpace(112);
+
+      // Group header pill
+      drawRoundedRect(ctx, PAD_X, y, CONTENT_W, 44, 10);
+      ctx.fillStyle = '#F5F5F7';
+      ctx.fill();
+
+      ctx.textBaseline = 'middle';
+      ctx.font = `600 23px ${FONT}`;
+      ctx.fillStyle = '#000000';
+      ctx.textAlign = 'left';
+      ctx.fillText(group.title, PAD_X + 16, y + 22);
+
+      ctx.textAlign = 'right';
+      const subText = formatMoney(gSum);
+      ctx.fillText(subText, PAD_X + CONTENT_W - 16, y + 22);
+      const subWidth = ctx.measureText(subText).width;
+
+      if (gRate) {
+        ctx.font = `500 21px ${FONT}`;
+        ctx.fillStyle = '#0071E3';
+        ctx.fillText(gRate, PAD_X + CONTENT_W - 16 - subWidth - 22, y + 22);
+      }
+
+      y += 50;
+
+      // Group rows
+      items.forEach((item, idx) => {
+        ctx.font = `400 22px ${FONT}`;
+        const lines = wrapCanvasText(ctx, item.name, COL_NAME_W);
+        const lineH = 29;
+        const rowH = Math.max(46, lines.length * lineH + 16);
+
+        ensureSpace(rowH + 4);
+
+        const midY = y + rowH / 2;
+        ctx.textBaseline = 'middle';
+
+        // Name lines
+        ctx.font = `400 22px ${FONT}`;
+        ctx.fillStyle = '#1D1D1F';
+        ctx.textAlign = 'left';
+        const textStartY = y + (rowH - (lines.length - 1) * lineH) / 2;
+        lines.forEach((line, li) => {
+          ctx.fillText(line, PAD_X + 12, textStartY + li * lineH);
+        });
+
+        // Qty
+        ctx.textAlign = 'right';
+        ctx.fillStyle = '#1D1D1F';
+        ctx.font = `400 22px ${FONT}`;
+        ctx.fillText(`${formatNumber(item.qty)} ${item.unit}`, COL_QTY_X, midY);
+
+        // Price
+        ctx.fillText(`${formatNumber(item.price)} ₴`, COL_PRICE_X, midY);
+
+        // Row total
+        const lineSum = (Number(item.qty) || 0) * (Number(item.price) || 0);
+        ctx.font = `600 22px ${FONT}`;
+        ctx.fillStyle = '#000000';
+        ctx.fillText(formatMoney(lineSum), COL_SUM_X - 8, midY);
+
+        y += rowH;
+
+        // Subtle divider between rows
+        if (idx < items.length - 1) {
+          ctx.strokeStyle = '#ECECEF';
+          ctx.lineWidth = 1.5;
+          ctx.beginPath();
+          ctx.moveTo(PAD_X + 8, y);
+          ctx.lineTo(PAD_X + CONTENT_W - 8, y);
+          ctx.stroke();
+        }
+      });
+
+      y += 14;
+    }
+
+    // Receipt summary / total block
+    const hasDiscount = Math.abs(project.discount) > 0.001;
+    const footerNeeded = (hasDiscount ? 86 : 0) + 210;
+    ensureSpace(footerNeeded);
+
+    y += 8;
+    ctx.strokeStyle = '#1D1D1F';
+    ctx.lineWidth = 2.5;
+    ctx.beginPath();
+    ctx.moveTo(PAD_X, y);
+    ctx.lineTo(PAD_X + CONTENT_W, y);
+    ctx.stroke();
+    y += 22;
+
+    if (hasDiscount) {
+      ctx.textBaseline = 'middle';
+      ctx.font = `400 23px ${FONT}`;
+      ctx.fillStyle = '#6E6E73';
+      ctx.textAlign = 'left';
+      ctx.fillText('Сума без коригування', PAD_X + 12, y + 14);
+      ctx.textAlign = 'right';
+      ctx.fillText(formatMoney(calc.rawSubtotal), PAD_X + CONTENT_W - 12, y + 14);
+      y += 38;
+
+      const sign = project.discount > 0 ? '+' : '';
+      const diffSign = calc.discountAmount > 0 ? '+' : '−';
+      const label = project.discount < 0 ? 'Знижка' : 'Націнка';
+      ctx.font = `500 23px ${FONT}`;
+      ctx.fillStyle = '#0071E3';
+      ctx.textAlign = 'left';
+      ctx.fillText(`${label} (${sign}${Number(project.discount.toFixed(2))}%)`, PAD_X + 12, y + 14);
+      ctx.textAlign = 'right';
+      ctx.fillText(`${diffSign}${formatMoney(Math.abs(calc.discountAmount))}`, PAD_X + CONTENT_W - 12, y + 14);
+      y += 42;
+    }
+
+    // Grand total box
+    drawRoundedRect(ctx, PAD_X, y, CONTENT_W, 84, 14);
+    ctx.fillStyle = '#F5F5F7';
+    ctx.fill();
+
+    ctx.textBaseline = 'middle';
+    ctx.font = `600 28px ${FONT}`;
+    ctx.fillStyle = '#1D1D1F';
+    ctx.textAlign = 'left';
+    ctx.fillText('Підсумкова сума', PAD_X + 26, y + 42);
+
+    ctx.font = `700 44px ${FONT}`;
+    ctx.fillStyle = '#000000';
+    ctx.textAlign = 'right';
+    ctx.fillText(formatMoney(calc.finalTotal), PAD_X + CONTENT_W - 26, y + 42);
+    y += 102;
+
+    // 4-column per-m2 breakdown strip
+    const wallsSum = calc.groupTotals.walls * calc.factor;
+    const ceilingSum = calc.groupTotals.ceiling * calc.factor;
+    const slopesSum = calc.groupTotals.slopes * calc.factor;
+
+    const metrics = [
+      {
+        label: 'Стіни',
+        value: wallsArea > 0 ? `${formatMoney(wallsSum / wallsArea).replace(' ₴', '')} ₴/м²` : '—',
+        sub: `${formatNumber(wallsArea)} м²`,
+        accent: false
+      },
+      {
+        label: 'Стеля',
+        value: ceilingArea > 0 ? `${formatMoney(ceilingSum / ceilingArea).replace(' ₴', '')} ₴/м²` : '—',
+        sub: `${formatNumber(ceilingArea)} м²`,
+        accent: false
+      },
+      {
+        label: 'Укоси',
+        value: slopesLen > 0 ? `${formatMoney(slopesSum / slopesLen).replace(' ₴', '')} ₴/м.п.` : '—',
+        sub: `${formatNumber(slopesLen)} м.п.`,
+        accent: false
+      },
+      {
+        label: 'Середня за м²',
+        value: totalBaseM2 > 0 ? `${formatMoney(calc.finalTotal / totalBaseM2).replace(' ₴', '')} ₴/м²` : '—',
+        sub: `${formatNumber(totalBaseM2)} м² (стіни + стеля)`,
+        accent: true
+      }
+    ];
+
+    const boxGap = 16;
+    const boxW = (CONTENT_W - boxGap * 3) / 4;
+    const boxH = 92;
+
+    metrics.forEach((m, i) => {
+      const bx = PAD_X + i * (boxW + boxGap);
+      drawRoundedRect(ctx, bx, y, boxW, boxH, 10);
+      ctx.fillStyle = m.accent ? 'rgba(0, 113, 227, 0.08)' : '#FFFFFF';
+      ctx.fill();
+      ctx.strokeStyle = m.accent ? 'rgba(0, 113, 227, 0.25)' : '#E5E5EA';
+      ctx.lineWidth = 1.5;
+      ctx.stroke();
+
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'top';
+      ctx.font = `500 18px ${FONT}`;
+      ctx.fillStyle = '#6E6E73';
+      ctx.fillText(m.label, bx + 16, y + 14);
+
+      ctx.font = `700 24px ${FONT}`;
+      ctx.fillStyle = m.accent ? '#0071E3' : '#000000';
+      ctx.fillText(m.value, bx + 16, y + 38);
+
+      ctx.font = `400 16px ${FONT}`;
+      ctx.fillStyle = '#86868B';
+      ctx.fillText(m.sub, bx + 16, y + 67);
+    });
+
+    flushPage();
+    return buildPdfFromJpegs(pages);
+  }
+
+  // Save PDF directly to phone/PC (clean receipt PDF, no printer dialog)
+  el.printBtn.addEventListener('click', async () => {
+    const project = getActiveProject();
+    el.printBtn.disabled = true;
+    try {
+      const blob = await generateReceiptPdfBlob();
+      const safeName = (project.name || 'Кошторис')
+        .trim()
+        .replace(/[\\/:*?"<>|]+/g, '')
+        .replace(/\s+/g, '_');
+      const today = new Date().toISOString().slice(0, 10);
+      const filename = `Кошторис_${safeName}_${today}.pdf`;
+
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = filename;
+      link.rel = 'noopener';
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      setTimeout(() => URL.revokeObjectURL(url), 15000);
+
+      showToast('PDF чек збережено');
+    } catch (_) {
+      showToast('Не вдалося створити PDF');
+    } finally {
+      el.printBtn.disabled = false;
+    }
   });
 
   // Sticky total visibility on mobile scroll (triggers as soon as big total scrolls under topbar)
