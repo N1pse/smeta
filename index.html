@@ -1,0 +1,189 @@
+<!DOCTYPE html>
+<html lang="uk">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="robots" content="noindex, nofollow, noarchive">
+  <meta name="theme-color" content="#ffffff">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-title" content="Кошторис">
+  <title>Кошторис робіт — Калькулятор</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="container topbar-inner">
+      <div class="project-picker">
+        <div class="project-title-row">
+          <input
+            type="text"
+            id="projectName"
+            class="project-title-input"
+            value="Паньківська 12"
+            aria-label="Назва об'єкта"
+            placeholder="Назва об'єкта"
+          >
+          <span class="mobile-sticky-total no-print" id="mobileStickyTotal" aria-hidden="true">404 615 ₴</span>
+        </div>
+        <div class="project-controls no-print">
+          <select id="projectSelect" class="select-minimal" aria-label="Збережені об'єкти"></select>
+          <button type="button" id="newProjectBtn" class="btn-text" title="Створити новий кошторис">Новий</button>
+          <button type="button" id="deleteProjectBtn" class="btn-text btn-danger-subtle" title="Видалити поточний кошторис" hidden>Видалити</button>
+        </div>
+      </div>
+
+      <div class="topbar-actions no-print">
+        <button type="button" id="resetBtn" class="btn-secondary">Скинути</button>
+        <button type="button" id="copyBtn" class="btn-secondary">Копіювати</button>
+        <button type="button" id="printBtn" class="btn-primary"><span class="label-desktop">Зберегти PDF</span><span class="label-mobile">PDF</span></button>
+      </div>
+    </div>
+  </header>
+
+  <main class="container main-content">
+    <!-- Print-only header metadata -->
+    <div class="print-meta">
+      <div class="print-meta-title" id="printProjectTitle">Паньківська 12</div>
+      <div class="print-meta-date" id="printDate"></div>
+    </div>
+
+    <!-- Summary Strip -->
+    <section class="summary-section" aria-label="Підсумок кошторису">
+      <div class="summary-primary">
+        <div class="summary-label">Підсумкова сума</div>
+        <div class="summary-total-row">
+          <div class="summary-total" id="grandTotal">404 615 ₴</div>
+          <div class="summary-original" id="originalTotal" hidden>404 615 ₴</div>
+        </div>
+        <div class="summary-note" id="discountSummaryNote" hidden></div>
+      </div>
+
+      <div class="summary-metrics">
+        <div class="metric-item">
+          <div class="metric-label">Стіни</div>
+          <div class="metric-value" id="metricWallsPerM2">1 363 ₴/м²</div>
+          <div class="metric-sub" id="metricWallsDetail">272 600 ₴ за 200 м²</div>
+        </div>
+        <div class="metric-item">
+          <div class="metric-label">Стеля</div>
+          <div class="metric-value" id="metricCeilingPerM2">1 476 ₴/м²</div>
+          <div class="metric-sub" id="metricCeilingDetail">82 640 ₴ за 56 м²</div>
+        </div>
+        <div class="metric-item">
+          <div class="metric-label">Укоси</div>
+          <div class="metric-value" id="metricSlopesPerMp">1 175 ₴/м.п.</div>
+          <div class="metric-sub" id="metricSlopesDetail">29 375 ₴ за 25 м.п.</div>
+        </div>
+        <div class="metric-item metric-item-accent">
+          <div class="metric-label">Середня за м²</div>
+          <div class="metric-value" id="metricOverallPerM2">1 581 ₴/м²</div>
+          <div class="metric-sub" id="metricOverallDetail">База 256 м² (стіни + стеля)</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Quick Controls: Bulk Area & Negotiation -->
+    <section class="controls-bar no-print" aria-label="Швидке налаштування площі та торгу">
+      <div class="control-group">
+        <span class="control-group-title">Площа об'єкта</span>
+        <div class="area-inputs">
+          <label class="inline-field area-field">
+            <span class="field-caption">Стіни</span>
+            <span class="field-input-wrap">
+              <input type="number" id="baseWalls" inputmode="decimal" min="0" step="1" value="200">
+              <span class="unit-tag">м²</span>
+            </span>
+          </label>
+          <label class="inline-field area-field">
+            <span class="field-caption">Стеля</span>
+            <span class="field-input-wrap">
+              <input type="number" id="baseCeiling" inputmode="decimal" min="0" step="1" value="56">
+              <span class="unit-tag">м²</span>
+            </span>
+          </label>
+          <label class="inline-field area-field">
+            <span class="field-caption">Укоси</span>
+            <span class="field-input-wrap">
+              <input type="number" id="baseSlopes" inputmode="decimal" min="0" step="1" value="25">
+              <span class="unit-tag">м.п.</span>
+            </span>
+          </label>
+        </div>
+      </div>
+
+      <div class="control-group">
+        <span class="control-group-title">Торг та знижка</span>
+        <div class="negotiation-controls">
+          <div class="segmented-pills" role="group" aria-label="Швидка знижка">
+            <button type="button" class="pill-btn is-active" data-discount="0">0%</button>
+            <button type="button" class="pill-btn" data-discount="-5">-5%</button>
+            <button type="button" class="pill-btn" data-discount="-10">-10%</button>
+            <button type="button" class="pill-btn" data-discount="-15">-15%</button>
+          </div>
+          <label class="inline-field field-compact" title="Відсоток знижки (-) або націнки (+)">
+            <input type="number" id="discountInput" step="0.5" min="-90" max="200" value="0">
+            <span class="unit-tag">%</span>
+          </label>
+          <button type="button" id="targetPriceBtn" class="btn-text-blue" title="Вказати бажану кінцеву суму">Підігнати суму</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- Target Price Inline Drawer (hidden by default) -->
+    <section class="target-drawer no-print" id="targetDrawer" hidden>
+      <div class="target-drawer-inner">
+        <label class="target-label" for="targetSumInput">Бажана кінцева сума для клієнта</label>
+        <div class="target-input-group">
+          <input type="number" id="targetSumInput" inputmode="decimal" min="0" step="500" placeholder="Наприклад, 380000">
+          <span class="unit-tag">₴</span>
+          <button type="button" id="applyTargetBtn" class="btn-primary btn-sm">Застосувати</button>
+          <button type="button" id="closeTargetBtn" class="btn-text">Скасувати</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- Estimate Table Container -->
+    <section class="table-section" aria-label="Таблиця видів робіт">
+      <div class="table-head">
+        <div class="col-check no-print"></div>
+        <div class="col-name">Вид робіт</div>
+        <div class="col-qty">Кількість</div>
+        <div class="col-price">Ціна</div>
+        <div class="col-total">Разом</div>
+        <div class="col-action no-print"></div>
+      </div>
+
+      <div id="groupsContainer"></div>
+    </section>
+
+    <!-- Bottom Add Custom Service & Info -->
+    <section class="bottom-bar no-print">
+      <button type="button" id="addRowBtn" class="btn-add-row">+ Додати позицію</button>
+      <div class="bottom-meta">
+        <span id="activeCountInfo">22 з 22 позицій враховано</span>
+        <button type="button" id="resetPricesBtn" class="btn-text-blue" hidden>Повернути базові ціни</button>
+      </div>
+    </section>
+
+    <!-- Print-only final total footer -->
+    <div class="print-footer">
+      <div class="print-footer-row" id="printDiscountRow" hidden>
+        <span>Знижка / коригування</span>
+        <span id="printDiscountValue"></span>
+      </div>
+      <div class="print-footer-row print-footer-grand">
+        <span>Підсумкова сума</span>
+        <span id="printGrandTotal">404 615 ₴</span>
+      </div>
+    </div>
+  </main>
+
+  <!-- Toast notification -->
+  <div class="toast no-print" id="toast" role="status" aria-live="polite"></div>
+
+  <script src="app.js"></script>
+</body>
+</html>
